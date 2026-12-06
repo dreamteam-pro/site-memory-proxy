@@ -22,7 +22,11 @@ const ORIGINS = (process.env.ALLOWED_ORIGINS || '')
 /* Модели, которые разрешено дёргать через этот прокси */
 const MODELS = new Set(['gemini-3.5-flash', 'gemini-3.5-flash-lite', 'gemini-3.6-flash',
                         'gemini-3.1-flash-lite', 'gemini-2.5-flash']);
-const FALLBACK = 'gemini-3.5-flash';   /* если Google не знает модель (404) — повтор с этой */
+/* Запасные модели. Если выбранная перегружена (503), исчерпала бесплатный
+   лимит (429) или недоступна (404/500), прокси пробует следующую по списку. */
+const FALLBACKS = ['gemini-3.5-flash', 'gemini-3.1-flash-lite', 'gemini-2.5-flash'];
+const RETRY = new Set([404, 429, 500, 503]);
+const sleep = ms => new Promise(ok => setTimeout(ok, ms));
 const UPSTREAM = process.env.GEMINI_UPSTREAM || 'https://generativelanguage.googleapis.com';
 const MAX_BODY = 8 * 1024 * 1024;   /* 8 МБ: снимок в base64 плюс запрос */
 
@@ -88,22 +92,72 @@ const server = http.createServer((req, res) => {
       generationConfig: body.generationConfig || {}
     };
 
-    const ask = m => fetch(
-      `${UPSTREAM}/v1beta/models/${m}:generateContent`,
-      { method: 'POST',
-        headers: { 'x-goog-api-key': KEY, 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload) });
+    /* Сколько ждать. Сайт ждёт ответа 3 минуты (часть уходит на пробуждение
+       Render), поэтому сам прокси укладывается в 100 с: первую модель ждёт
+       до 45 с, запасные — до 30 с, и переключается, а не висит. */
+    const t0 = Date.now();
+    const BUDGET = 100000;
+    const left = () => BUDGET - (Date.now() - t0);
 
-    try {
-      let r = await ask(model);
-      if (r.status === 404 && model !== FALLBACK) r = await ask(FALLBACK);
-      const text = await r.text();
+    /* «Обдумывание» у моделей Gemini 3 сильно замедляет ответ под нагрузкой.
+       Для разбора фото оно почти ничего не даёт, поэтому ставим низкий уровень.
+       Если модель такую настройку не примет (400) — повтор без неё. */
+    const ownThinking = !!(payload.generationConfig && payload.generationConfig.thinkingConfig);
+    function config(m, think) {
+      const g = Object.assign({}, payload.generationConfig);
+      if (think && !ownThinking) {
+        if (m.indexOf('gemini-3') === 0)   g.thinkingConfig = { thinkingLevel: 'low' };
+        if (m.indexOf('gemini-2.5') === 0) g.thinkingConfig = { thinkingBudget: 0 };
+      }
+      return g;
+    }
+
+    async function ask(m, cap, think) {
+      const ms = Math.min(cap, left());
+      if (ms < 5000) return { status: 504, text: '' };
+      try {
+        const r = await fetch(`${UPSTREAM}/v1beta/models/${m}:generateContent`, {
+          method: 'POST',
+          headers: { 'x-goog-api-key': KEY, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ contents: payload.contents, generationConfig: config(m, think) }),
+          signal: AbortSignal.timeout(ms)
+        });
+        return { status: r.status, text: await r.text() };
+      } catch (e) {
+        const slow = e && (e.name === 'TimeoutError' || e.name === 'AbortError');
+        return { status: slow ? 504 : 502, text: '', err: e && e.message };
+      }
+    }
+
+    /* очередь попыток: выбранная модель (при коротком сбое 503 — ещё раз
+       через 2 с), затем запасные */
+    const chain = [model, model].concat(FALLBACKS.filter(m => m !== model));
+    let r = null, last = null;
+    for (let i = 0; i < chain.length && left() > 5000; i++) {
+      const m = chain[i];
+      if (i === 1 && !(last && (last.status === 503 || last.status === 500))) continue;
+      if (i > 0) await sleep(i === 1 ? 2000 : 500);
+      let a = await ask(m, i < 2 ? 45000 : 30000, true);
+      if (a.status === 400 && !ownThinking) a = await ask(m, 30000, false);
+      console.log('try', i + 1, m, '→', a.status, Math.round((Date.now() - t0) / 1000) + 's');
+      last = a;
+      if (!RETRY.has(a.status) && a.status !== 504 && a.status !== 502) { r = a; break; }
+    }
+
+    if (r) {
       res.writeHead(r.status, Object.assign(
         { 'Content-Type': 'application/json; charset=utf-8' }, cors(origin)));
-      res.end(text);
-    } catch (e) {
-      send(res, 502, { error: { message: 'Upstream request failed: ' + (e && e.message) } }, origin);
+      return res.end(r.text);
     }
+    /* все попытки не удались: отдаём понятную причину */
+    if (last && last.text) {
+      res.writeHead(last.status, Object.assign(
+        { 'Content-Type': 'application/json; charset=utf-8' }, cors(origin)));
+      return res.end(last.text);
+    }
+    send(res, 504, { error: { message:
+      'Модели Google сейчас перегружены и не ответили вовремя. Повторите через минуту.' +
+      (last && last.err && last.status === 502 ? ' (' + last.err + ')' : '') } }, origin);
   });
 });
 
