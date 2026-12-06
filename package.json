@@ -1,0 +1,8 @@
+{
+  "name": "site-memory-proxy",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Прокси к Gemini для SITE MEMORY AI: держит ключ на сервере",
+  "engines": { "node": ">=20" },
+  "scripts": { "start": "node server.js" }
+}
