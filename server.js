@@ -21,10 +21,10 @@ const ORIGINS = (process.env.ALLOWED_ORIGINS || '')
 
 /* Модели, которые разрешено дёргать через этот прокси */
 const MODELS = new Set(['gemini-3.5-flash', 'gemini-3.5-flash-lite', 'gemini-3.6-flash',
-                        'gemini-3.1-flash-lite', 'gemini-2.5-flash']);
+                        'gemini-3.1-flash-lite']);
 /* Запасные модели. Если выбранная перегружена (503), исчерпала бесплатный
    лимит (429) или недоступна (404/500), прокси пробует следующую по списку. */
-const FALLBACKS = ['gemini-3.5-flash', 'gemini-3.1-flash-lite', 'gemini-2.5-flash'];
+const FALLBACKS = ['gemini-3.5-flash', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite'];
 const RETRY = new Set([404, 429, 500, 503]);
 const sleep = ms => new Promise(ok => setTimeout(ok, ms));
 const UPSTREAM = process.env.GEMINI_UPSTREAM || 'https://generativelanguage.googleapis.com';
@@ -107,7 +107,6 @@ const server = http.createServer((req, res) => {
       const g = Object.assign({}, payload.generationConfig);
       if (think && !ownThinking) {
         if (m.indexOf('gemini-3') === 0)   g.thinkingConfig = { thinkingLevel: 'low' };
-        if (m.indexOf('gemini-2.5') === 0) g.thinkingConfig = { thinkingBudget: 0 };
       }
       return g;
     }
@@ -140,7 +139,7 @@ const server = http.createServer((req, res) => {
       let a = await ask(m, i < 2 ? 45000 : 30000, true);
       if (a.status === 400 && !ownThinking) a = await ask(m, 30000, false);
       console.log('try', i + 1, m, '→', a.status, Math.round((Date.now() - t0) / 1000) + 's');
-      last = a;
+      if (a.status !== 404 || !last) last = a;   /* 404 запасной модели не прячет настоящую причину */
       if (!RETRY.has(a.status) && a.status !== 504 && a.status !== 502) { r = a; break; }
     }
 
